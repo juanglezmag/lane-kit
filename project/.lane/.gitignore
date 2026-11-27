@@ -1,0 +1,6 @@
+# Estado de cada carril: no se versiona
+slot.env
+brief.md
+lane.json
+verify.json
+verify-logs/

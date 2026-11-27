@@ -1,0 +1,1130 @@
+#!/usr/bin/env python3
+"""lane: base global para trabajar con agentes en paralelo, personalizable por proyecto.
+
+Global (una vez por maquina) y por proyecto (una vez por repo):
+  lane install [--only=claude,codex,kiro] [--skills-from=DIR]   guard + protocolo en los CLIs
+  lane init [--recipe a,b] [--agent A] [--prefix P] [--engineering] [--personal] [--vendor]
+  lane sync                       regenera las copias generadas (Codex, Kiro) desde la fuente
+  lane doctor                     maquina + repo: CLIs, guard, drift de instrucciones y skills
+  lane recipes                    recetas de verify disponibles
+
+Carriles (un worktree + una ventana tmux + un agente por tarea; Claude Code, Codex o Kiro):
+  lane new <feat|fix|chore|spike> <slug> [--agent A] [--stack] (--brief "..." | --brief-file F | -)
+  lane attach <rama> [--agent A] [--stack] [--brief ...]
+  lane inbox [--all] [--json] · lane go <slug> · lane back
+  lane ready <slug>               ¿se puede publicar? verify en HEAD, runtime si toca, base integrada
+  lane ship [<slug>]              publica lo que permita el nivel de autonomia de su clase
+  lane done <slug> [--force]      baja el stack, cuenta los hallazgos de review y quita el worktree
+
+Verificacion y medida:
+  lane verify [--tags t] [--only paso] [--skip-slow] [--list]
+  lane stack <assign|info|wait|fresh|up|ps|logs|exec ...> · lane stack ls | on <slug> | off <slug>
+  lane arch [--init-baseline|--shrink-baseline]
+  lane eval [ID ...] [--agent A ...] [--timeout s] · lane eval --new ID
+  lane autonomy                   por clase: racha, reverts, ceremonia y si toca subir o bajar
+  lane revert <slug>              apunta que lo de un carril se revirtio (corta su racha)
+  lane lens-stats                 que lentes de review acaban cambiando codigo
+  lane stats · lane brief · lane status --tmux · lane tmux
+"""
+
+from __future__ import annotations
+
+import configparser
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+KIT = Path(os.path.realpath(__file__)).parent.parent
+CORE = KIT / "core"
+sys.path.insert(0, str(CORE))
+sys.dont_write_bytecode = True
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "lane"
+WORKING_WINDOW_S = int(os.environ.get("LANE_WORKING_WINDOW", "20"))
+TYPES = ("feat", "fix", "chore", "spike")
+CLASSES = ("trivial", "medio", "alto")
+BRIEF_TEMPLATE = """OBJETIVO  <el resultado observable, en una frase>
+CHECK     <el comando o comprobacion que demuestra que esta hecho: lane verify + lo especifico>
+CLASE     trivial | medio | alto
+ZONA      <modulos, puertos o rutas que toca; lo que NO debe tocar>
+CONTEXTO  <opcional: enlaces, ticket, decisiones ya tomadas>
+"""
+BLOCK = re.compile(r"^\s*\**\s*ESTADO\b.*$", re.M)
+NEEDS_ME = re.compile(r"^\s*\**\s*TE NECESITO\s*\**\s*[:：]?\s*\**\s*(.+)$", re.M)
+WAITING, WORKING, CLOSED, NONE = "te espera", "trabajando", "cerrado", "sin panel"
+EXIT_MARK = "[lane] el agente termino"
+ICON = {WAITING: "🟡", WORKING: "🟢", CLOSED: "⚪", NONE: "⚫"}
+
+
+# ── repo y config ───────────────────────────────────────────────────────────
+
+
+def sh(*cmd: str, cwd: str | Path | None = None, check: bool = False) -> str:
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    if check and r.returncode:
+        raise SystemExit(f"error: {' '.join(cmd)}\n{r.stderr.strip()}")
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def main_worktree() -> Path:
+    out = sh("git", "worktree", "list", "--porcelain")
+    if not out:
+        raise SystemExit("error: no estas dentro de un repo git.")
+    return Path(out.splitlines()[0].removeprefix("worktree "))
+
+
+def git_common_dir(root: Path) -> Path:
+    return Path(sh("git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir", check=True))
+
+
+def load_cfg(root: Path) -> configparser.ConfigParser:
+    cfg = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=(";", "#"))
+    cfg.optionxform = str
+    path = root / ".lane" / "lane.ini"
+    if not path.exists():
+        raise SystemExit(f"error: falta {path}. Inicializa el repo: cd {root} && lane init")
+    cfg.read(path, encoding="utf-8")
+    return cfg
+
+
+@dataclass
+class Project:
+    root: Path
+    name: str
+    base: str
+    remote: str
+    prefix: str
+    session: str
+    cfg: configparser.ConfigParser
+
+    def get(self, key: str, default: str = "") -> str:
+        section, _, k = key.partition(".")
+        return self.cfg.get(section, k, fallback=default).strip()
+
+    def worktree_path(self, slug: str) -> Path:
+        pattern = self.get("project.worktree_path", "../{repo}-{slug}")
+        return (self.root / pattern.format(repo=self.root.name, slug=slug)).resolve()
+
+    def branch(self, kind: str, slug: str) -> str:
+        return f"{self.prefix}/{kind}/{slug}" if self.prefix else f"{kind}/{slug}"
+
+
+def project() -> Project:
+    root = main_worktree()
+    cfg = load_cfg(root)
+    name = cfg.get("project", "name", fallback=root.name).strip() or root.name
+    return Project(
+        root=root,
+        name=name,
+        base=cfg.get("project", "base", fallback="main").strip(),
+        remote=cfg.get("project", "remote", fallback="origin").strip(),
+        prefix=cfg.get("project", "branch_prefix", fallback="").strip(),
+        session=cfg.get("tmux", "session", fallback=name).strip() or name,
+        cfg=cfg,
+    )
+
+
+# ── brief ───────────────────────────────────────────────────────────────────
+
+
+def parse_brief(text: str) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    current = None
+    for line in text.splitlines():
+        m = re.match(r"^\s*(OBJETIVO|CHECK|CLASE|ZONA|CONTEXTO)\b[\s:]*(.*)$", line, re.I)
+        if m:
+            current = m.group(1).upper()
+            fields[current] = m.group(2).strip()
+        elif current and line.strip():
+            fields[current] = (fields[current] + "\n" + line.strip()).strip()
+    return fields
+
+
+def validate_brief(text: str) -> tuple[dict[str, str], list[str]]:
+    """El brief no esta listo si falta OBJETIVO o CHECK, o si CLASE no es una de las tres."""
+    f = parse_brief(text)
+    problems = [f"falta {k}" for k in ("OBJETIVO", "CHECK") if not f.get(k) or f[k].strip() in {"-", "?", "<", ""}]
+    clase = (f.get("CLASE") or "").split()[0].lower() if f.get("CLASE") else ""
+    if clase not in CLASSES:
+        problems.append(f"CLASE debe ser {' | '.join(CLASSES)} (recibido '{f.get('CLASE', '')}')")
+    if f.get("CHECK", "").strip().lower() in {"-", "n/a", "na", "ninguno"}:
+        problems.append("CHECK vacio: sin forma de comprobarlo no hay bucle que cierre")
+    f["CLASE"] = clase
+    return f, problems
+
+
+def read_brief(args: list[str]) -> str | None:
+    if "--brief" in args:
+        return args[args.index("--brief") + 1]
+    if "--brief-file" in args:
+        return Path(args[args.index("--brief-file") + 1]).read_text(encoding="utf-8")
+    if "-" in args:
+        return sys.stdin.read()
+    return None
+
+
+def opening_prompt(brief: str) -> str:
+    return (
+        "Trabajas en este carril. Lee AGENTS.md antes de tocar nada y sigue su flujo. "
+        "El brief esta tambien en .lane/brief.md. Cierra cada turno con el bloque ESTADO / TE NECESITO / EVIDENCIA.\n\n"
+        + brief.strip()
+    )
+
+
+# ── tmux ────────────────────────────────────────────────────────────────────
+
+
+def tmux(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["tmux", *args], capture_output=True, text=True)
+
+
+def agent_command(p: Project, agent: str, prompt: str, worktree: Path) -> list[str]:
+    template = p.get(f"agents.{agent}")
+    if not template:
+        known = [k for k, _ in p.cfg.items("agents") if k != "default"] if p.cfg.has_section("agents") else []
+        raise SystemExit(f"error: agente '{agent}' sin comando en [agents] de .lane/lane.ini (hay: {', '.join(known)})")
+    argv = shlex.split(template)
+    subs = {"{git_common_dir}": str(git_common_dir(worktree)), "{worktree}": str(worktree)}
+    out = []
+    for a in argv:
+        if a == "{prompt}":
+            out.append(prompt)
+        else:
+            for k, v in subs.items():
+                a = a.replace(k, v)
+            out.append(a)
+    if "{prompt}" not in argv:
+        out.append(prompt)
+    return out
+
+
+def launch(p: Project, slug: str, path: Path, command: list[str]) -> str:
+    # El comando va dentro de un shell: al salir el agente el panel queda abierto (estado "cerrado")
+    # y puedes relanzarlo con la flecha arriba.
+    inner = " ".join(shlex.quote(c) for c in command)
+    shell_cmd = f"{inner}; echo; echo '{EXIT_MARK}. Relanzalo o cierra con: lane done {slug}'; exec $SHELL"
+    current = tmux("display-message", "-p", "#S").stdout.strip() if os.environ.get("TMUX") else ""
+    session = current or p.session
+    if current or tmux("has-session", "-t", p.session).returncode == 0:
+        tmux("new-window", "-d", "-t", f"{session}:", "-n", slug, "-c", str(path), "bash", "-lc", shell_cmd)
+    else:
+        tmux("new-session", "-d", "-s", p.session, "-n", slug, "-c", str(path), "bash", "-lc", shell_cmd)
+        session = p.session
+    configure_tmux()
+    return session
+
+
+def configure_tmux() -> None:
+    me = shutil.which("lane") or os.path.realpath(__file__)
+    segment = f"#({me} status --tmux) "
+    current = tmux("show-options", "-gv", "status-right").stdout.rstrip("\n")
+    if segment not in current:
+        tmux("set-option", "-g", "status-right", segment + current)
+    tmux("set-option", "-g", "status-right-length", "160")
+    tmux("set-option", "-g", "status-interval", "10")
+    tmux("bind-key", "i", "display-popup", "-E", "-w", "90%", "-h", "60%", f"{me} pick")
+    tmux("bind-key", "b", "run-shell", f"{me} back")
+
+
+def find_pane(path: Path) -> tuple[str, str] | None:
+    """(destino sesion:ventana.panel, comando en primer plano) del panel abierto en el worktree."""
+    listing = tmux("list-panes", "-a", "-F", "#{session_name}:#{window_index}.#{pane_index}\t#{pane_current_path}\t#{pane_current_command}")
+    p = str(path)
+    for line in listing.stdout.splitlines():
+        target, cwd, command = (line.split("\t") + ["", ""])[:3]
+        if cwd == p or cwd.startswith(p + "/"):
+            return target, command
+    return None
+
+
+# ── estado de un carril ─────────────────────────────────────────────────────
+
+
+@dataclass
+class Lane:
+    slug: str
+    path: str
+    branch: str
+    state: str
+    ask: str
+    idle_min: int
+    agent: str
+    clase: str
+    verify: str
+    stack_up: bool
+    last_commit: str
+
+
+def _cache() -> dict:
+    try:
+        return json.loads((STATE_DIR / "panes.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_cache(data: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_DIR / "panes.json.tmp"
+    tmp.write_text(json.dumps(data))
+    tmp.replace(STATE_DIR / "panes.json")
+
+
+def agent_exited(text: str) -> bool:
+    """El envoltorio de `launch` escribe EXIT_MARK cuando el agente sale (vale para cualquier CLI)."""
+    return EXIT_MARK in "\n".join(text.rstrip().splitlines()[-6:])
+
+
+def classify(text: str, idle_s: float, foreground: str = "") -> tuple[str, str]:
+    """Estado y peticion a partir de lo visible en el panel.
+
+    - El agente salio (el envoltorio de lane escribio su marca): cerrado.
+    - El panel cambia: trabajando (los TUIs de los tres CLIs pintan un contador mientras trabajan).
+    - Quieto: te espera. Si hay bloque de cierre, la peticion es su TE NECESITO; si no, la ultima
+      linea (una aprobacion, una pregunta) y se marca que el agente no cerro con el bloque.
+    """
+    tail = "\n".join(text.rstrip().splitlines()[-60:])
+    if agent_exited(text):
+        found = NEEDS_ME.findall(tail)
+        return CLOSED, (found[-1].strip(" *") if found else "")
+    if idle_s < WORKING_WINDOW_S:
+        return WORKING, ""
+    found = NEEDS_ME.findall(tail)
+    if found and BLOCK.search(tail):
+        return WAITING, found[-1].strip(" *")
+    lines = [ln.strip() for ln in tail.splitlines() if ln.strip() and not set(ln.strip()) <= set("─━-=│|╭╮╰╯ ")]
+    last = lines[-1][:140] if lines else ""
+    return WAITING, f"(sin bloque de cierre) {last}"
+
+
+CEREMONY = re.compile(r"(?i)^\s*\(sin bloque de cierre\)|¿\s*(contin|sigo|seguimos|quieres|procedo|lo hago|te parece|hago)|^\s*(nada|ninguna)\b")
+
+
+def ask_kind(text: str, ask: str) -> str:
+    """hecho (cerro con la tarea terminada), decision (pide algo que solo decide el operador) o
+    ceremonia (pregunta si sigue, o no cerro con el bloque). Punto 1: medir cuanto de la bandeja es ruido."""
+    estado = re.findall(r"^\s*\**\s*ESTADO\s*\**\s*[:：]?\s*(.+)$", "\n".join(text.splitlines()[-60:]), re.M)
+    if estado and "hecho" in estado[-1].lower() and re.match(r"(?i)\s*(nada|ninguna|-)\b", ask):
+        return "hecho"
+    return "ceremonia" if CEREMONY.search(ask) else "decision"
+
+
+def verify_badge(path: Path) -> str:
+    try:
+        stamp = json.loads((path / ".lane" / "verify.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return "sin verify"
+    head = sh("git", "-C", str(path), "rev-parse", "HEAD")
+    if stamp.get("sha") != head:
+        return "verify viejo"
+    if not stamp.get("ok"):
+        return "verify ROJO"
+    return "verify verde" + ("" if stamp.get("full") else " (parcial)")
+
+
+def worktrees(p: Project) -> list[tuple[Path, str]]:
+    out, path = [], None
+    for line in sh("git", "-C", str(p.root), "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            path = Path(line[9:])
+        elif line.startswith("branch ") and path:
+            out.append((path, line[7:].removeprefix("refs/heads/")))
+        elif line == "detached" and path:
+            out.append((path, "(detached)"))
+    return out
+
+
+def lane_meta(path: Path) -> dict:
+    try:
+        return json.loads((path / ".lane" / "lane.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def slug_of(p: Project, path: Path) -> str:
+    meta = lane_meta(path)
+    if meta.get("slug"):
+        return meta["slug"]
+    return path.name.removeprefix(f"{p.root.name}-") if path != p.root else path.name
+
+
+def stack_up(path: Path) -> bool:
+    slot = path / ".lane" / "slot.env"
+    if not slot.exists() or not shutil.which("docker"):
+        return False
+    m = re.search(r"^COMPOSE_PROJECT_NAME=(.+)$", slot.read_text(), re.M)
+    return bool(m and sh("docker", "ps", "-q", "--filter", f"label=com.docker.compose.project={m.group(1)}"))
+
+
+def lanes(p: Project, include_main: bool = False) -> list[Lane]:
+    cache = _cache()
+    now = time.time()
+    out = []
+    for path, branch in worktrees(p):
+        if path == p.root and not include_main:
+            continue
+        meta = lane_meta(path)
+        pane = find_pane(path)
+        if pane is None:
+            state, ask, idle = NONE, "", 0.0
+        else:
+            target, foreground = pane
+            text = tmux("capture-pane", "-p", "-t", target, "-S", "-80").stdout
+            digest = hashlib.sha1(text.encode()).hexdigest()
+            entry = cache.get(str(path), {})
+            if entry.get("hash") != digest:
+                entry = {"hash": digest, "changed": now}
+                cache[str(path)] = entry
+            idle = now - entry["changed"]
+            state, ask = classify(text, idle, foreground)
+            if state == WAITING and ask and entry.get("ask") != ask:
+                entry["ask"] = ask
+                record("ask", slug=slug_of(p, path), clase=meta.get("clase", ""), agent=meta.get("agent", ""),
+                       kind=ask_kind(text, ask))
+        out.append(
+            Lane(
+                slug=slug_of(p, path),
+                path=str(path),
+                branch=branch,
+                state=state,
+                ask=ask,
+                idle_min=int(idle // 60),
+                agent=meta.get("agent", ""),
+                clase=meta.get("clase", ""),
+                verify=verify_badge(path),
+                stack_up=stack_up(path),
+                last_commit=sh("git", "-C", str(path), "log", "-1", "--format=%cr · %s")[:70],
+            )
+        )
+    _save_cache(cache)
+    order = {WAITING: 0, WORKING: 1, CLOSED: 2, NONE: 3}
+    return sorted(out, key=lambda lane: (order[lane.state], -lane.idle_min))
+
+
+def lane_by_slug(p: Project, slug: str) -> Path:
+    for path, _ in worktrees(p):
+        if path != p.root and slug_of(p, path) == slug:
+            return path
+    raise SystemExit(f"error: no hay carril '{slug}'. Mira: lane inbox --all")
+
+
+# ── historial (para graduar autonomia con datos) ────────────────────────────
+
+
+def record(event: str, **data: object) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with (STATE_DIR / "history.jsonl").open("a") as fh:
+        fh.write(json.dumps({"event": event, "at": int(time.time()), **data}) + "\n")
+
+
+# ── comandos ────────────────────────────────────────────────────────────────
+
+
+def write_lane_files(path: Path, meta: dict, brief: str | None) -> None:
+    (path / ".lane").mkdir(exist_ok=True)
+    (path / ".lane" / "lane.json").write_text(json.dumps(meta, indent=1))
+    if brief is not None:
+        (path / ".lane" / "brief.md").write_text(brief.strip() + "\n")
+
+
+def copy_personal(p: Project, path: Path) -> None:
+    """Modo personal: los ficheros del kit no estan en git; se copian del worktree principal."""
+    listing = git_common_dir(p.root) / "lane-personal"
+    if not listing.exists():
+        return
+    copied = 0
+    for rel in listing.read_text().splitlines():
+        rel = rel.strip()
+        src, dst = p.root / rel, path / rel
+        if not rel or not src.exists() or dst.exists():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_dir():
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+        copied += 1
+    if copied:
+        print(f"modo personal: {copied} rutas del kit copiadas al carril (fuera de git)")
+
+
+def core_stack(path: Path, *args: str) -> int:
+    return subprocess.run([str(CORE / "stack.sh"), *args], cwd=path).returncode
+
+
+def assign_stack(path: Path) -> None:
+    r = subprocess.run([str(CORE / "stack.sh"), "assign"], cwd=path)
+    if r.returncode:
+        print("aviso: no se pudo asignar slot de stack", file=sys.stderr)
+
+
+def cmd_new(args: list[str]) -> int:
+    if len(args) < 2 or args[0] not in TYPES:
+        print(f"uso: lane new <{'|'.join(TYPES)}> <slug> [--agent A] [--stack] (--brief '...' | --brief-file F | -)", file=sys.stderr)
+        return 2
+    kind, slug = args[0], args[1]
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", slug):
+        print(f"error: slug invalido '{slug}': minusculas, numeros, '.', '-', '_'", file=sys.stderr)
+        return 2
+    brief = read_brief(args)
+    if brief is None:
+        print("error: falta el brief. Plantilla (lane brief):\n" + BRIEF_TEMPLATE, file=sys.stderr)
+        return 2
+    fields, problems = validate_brief(brief)
+    if problems:
+        print("brief no listo: " + "; ".join(problems) + ".\nSi no sabes rellenarlo, la tarea no esta lista: pasala antes por /sharpen.", file=sys.stderr)
+        return 2
+    p = project()
+    agent = args[args.index("--agent") + 1] if "--agent" in args else p.get("agents.default", "claude")
+    branch = p.branch(kind, slug)
+    path = p.worktree_path(slug)
+    if path.exists():
+        print(f"error: ya existe {path}", file=sys.stderr)
+        return 1
+    if sh("git", "-C", str(p.root), "rev-parse", "--verify", "-q", f"refs/heads/{branch}"):
+        print(f"error: la rama {branch} ya existe. Para trabajarla: lane attach {branch}", file=sys.stderr)
+        return 1
+    print(f"actualizando {p.remote}/{p.base}...")
+    subprocess.run(["git", "-C", str(p.root), "fetch", p.remote, p.base], check=False)
+    r = subprocess.run(["git", "-C", str(p.root), "worktree", "add", "--no-track", str(path), "-b", branch, f"{p.remote}/{p.base}"])
+    if r.returncode:
+        return r.returncode
+    copy_personal(p, path)
+    meta = {"slug": slug, "type": kind, "branch": branch, "agent": agent, "clase": fields["CLASE"], "created": int(time.time())}
+    write_lane_files(path, meta, brief)
+    if "--stack" in args or fields["CLASE"] == "alto":
+        assign_stack(path)
+    session = launch(p, slug, path, agent_command(p, agent, opening_prompt(brief), path))
+    record("new", slug=slug, clase=fields["CLASE"], agent=agent, branch=branch)
+    extra = ""
+    if fields["CLASE"] == "alto":
+        extra = "\nCLASE alto: el agente hace /architect e /interrogate antes de escribir codigo, y el merge exige tu aprobacion."
+    print(f"carril {slug} ({fields['CLASE']}, {agent}) en tmux {session}:{slug}, rama {branch}.{extra}")
+    return 0
+
+
+def cmd_attach(args: list[str]) -> int:
+    if not args:
+        print("uso: lane attach <rama> [--agent A] [--stack] [--brief ...]", file=sys.stderr)
+        return 2
+    p = project()
+    branch = args[0].removeprefix(f"{p.remote}/")
+    slug = branch.rsplit("/", 1)[-1]
+    path = p.worktree_path(slug)
+    if path.exists():
+        print(f"error: ya existe {path}", file=sys.stderr)
+        return 1
+    brief = read_brief(args)
+    fields = {"CLASE": ""}
+    if brief is not None:
+        fields, problems = validate_brief(brief)
+        if problems:
+            print("brief no listo: " + "; ".join(problems), file=sys.stderr)
+            return 2
+    subprocess.run(["git", "-C", str(p.root), "fetch", p.remote], check=False)
+    local = sh("git", "-C", str(p.root), "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
+    cmd = ["git", "-C", str(p.root), "worktree", "add", str(path), branch] if local else [
+        "git", "-C", str(p.root), "worktree", "add", "--track", "-b", branch, str(path), f"{p.remote}/{branch}"]
+    if subprocess.run(cmd).returncode:
+        return 1
+    copy_personal(p, path)
+    agent = args[args.index("--agent") + 1] if "--agent" in args else p.get("agents.default", "claude")
+    write_lane_files(path, {"slug": slug, "type": "attach", "branch": branch, "agent": agent, "clase": fields["CLASE"], "created": int(time.time())}, brief)
+    if "--stack" in args:
+        assign_stack(path)
+    prompt = opening_prompt(brief) if brief else "Retomas esta rama. Lee AGENTS.md y el historial (git log) y espera instrucciones."
+    session = launch(p, slug, path, agent_command(p, agent, prompt, path))
+    print(f"carril {slug} enganchado a {branch} en tmux {session}:{slug}")
+    return 0
+
+
+def render(items: list[Lane]) -> str:
+    if not items:
+        return "Nada te espera."
+    rows = []
+    for lane in items:
+        tags = " · ".join(x for x in (lane.clase, lane.agent, lane.verify, "stack arriba" if lane.stack_up else "") if x)
+        idle = f" · {lane.idle_min} min" if lane.state == WAITING and lane.idle_min else ""
+        rows.append(f"{ICON[lane.state]} {lane.slug:<22} {lane.state}{idle}  [{tags}]")
+        if lane.ask:
+            rows.append(f"     ↳ {lane.ask}")
+        if lane.last_commit:
+            rows.append(f"     · {lane.last_commit}")
+    return "\n".join(rows)
+
+
+def cmd_inbox(args: list[str]) -> int:
+    p = project()
+    items = lanes(p)
+    if "--all" not in args:
+        items = [lane for lane in items if lane.state == WAITING]
+    if "--json" in args:
+        print(json.dumps([asdict(x) for x in items], ensure_ascii=False, indent=1))
+    else:
+        print(render(items))
+    return 0
+
+
+def cmd_status(args: list[str]) -> int:
+    try:
+        p = project()
+        items = lanes(p)
+    except SystemExit:
+        return 0
+    waiting = [lane.slug for lane in items if lane.state == WAITING]
+    working = sum(1 for lane in items if lane.state == WORKING)
+    text = (f"🟡 {len(waiting)}: {','.join(waiting)[:40]} " if waiting else "") + (f"🟢 {working}" if working else "")
+    print(text or "lane: -")
+    return 0
+
+
+def cmd_pick(args: list[str]) -> int:
+    p = project()
+    items = lanes(p)
+    if not items:
+        print("No hay carriles.")
+        input("[enter]")
+        return 0
+    print(render(items))
+    print()
+    choice = input("slug al que saltar (enter para salir): ").strip()
+    return cmd_go([choice]) if choice else 0
+
+
+def cmd_go(args: list[str]) -> int:
+    if not args:
+        print("uso: lane go <slug>", file=sys.stderr)
+        return 2
+    p = project()
+    path = lane_by_slug(p, args[0])
+    pane = find_pane(path)
+    if pane is None:
+        print(f"el carril {args[0]} no tiene panel abierto. Relanza el agente en {path}.", file=sys.stderr)
+        return 1
+    target = pane[0]
+    session, window = target.split(":", 1)[0], target.rsplit(".", 1)[0]
+    if os.environ.get("TMUX"):
+        here = tmux("display-message", "-p", "#{session_name}:#{window_index}.#{pane_index}").stdout.strip()
+        if here and here != target:
+            tmux("set-option", "-g", "@lane_back", here)
+        tmux("select-window", "-t", window)
+        tmux("select-pane", "-t", target)
+        tmux("switch-client", "-t", session)
+        return 0
+    tmux("select-window", "-t", window)
+    os.execvp("tmux", ["tmux", "attach", "-t", session])
+    return 0
+
+
+def cmd_back(args: list[str]) -> int:
+    target = tmux("show-options", "-gqv", "@lane_back").stdout.strip()
+    if not target:
+        tmux("display-message", "lane: no hay panel al que volver")
+        return 1
+    tmux("switch-client", "-t", target.split(":", 1)[0])
+    tmux("select-window", "-t", target.rsplit(".", 1)[0])
+    tmux("select-pane", "-t", target)
+    return 0
+
+
+def changed_files(p: Project, path: Path) -> list[str]:
+    return [f for f in sh("git", "-C", str(path), "diff", "--name-only", f"{p.remote}/{p.base}...HEAD").splitlines() if f]
+
+
+def ready_problems(p: Project, path: Path, meta: dict, fetch: bool = True) -> tuple[list[str], dict]:
+    """Todo lo que impide publicar el carril. Lo comparten `lane ready` y `lane ship`."""
+    problems: list[str] = []
+    head = sh("git", "-C", str(path), "rev-parse", "HEAD")
+    dirty = sh("git", "-C", str(path), "status", "--porcelain", "--untracked-files=no")
+    if dirty:
+        problems.append(f"hay cambios sin commitear:\n{dirty}")
+    try:
+        stamp = json.loads((path / ".lane" / "verify.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        stamp = {}
+    if not stamp:
+        problems.append("no hay sello de verify: que el agente ejecute lane verify")
+    elif stamp.get("sha") != head:
+        problems.append(f"el verify es de {str(stamp.get('sha'))[:8]}, no del HEAD {head[:8]}: hay commits sin verificar")
+    elif not stamp.get("ok"):
+        rojos = [st["step"] for st in stamp.get("steps", []) if not st.get("ok")]
+        problems.append(f"verify ROJO en HEAD: {', '.join(rojos)}")
+    elif not stamp.get("full"):
+        problems.append(f"verify parcial ({stamp.get('filter')}): hace falta una pasada completa")
+    if fetch:
+        subprocess.run(["git", "-C", str(path), "fetch", "-q", p.remote, p.base], check=False)
+    if subprocess.run(["git", "-C", str(path), "merge-base", "--is-ancestor", f"{p.remote}/{p.base}", "HEAD"]).returncode:
+        problems.append(f"la rama no contiene {p.remote}/{p.base}: integra base (merge) y vuelve a verificar")
+    changed = changed_files(p, path)
+    if not changed and sh("git", "-C", str(path), "rev-list", "--count", f"{p.remote}/{p.base}..HEAD") in ("", "0"):
+        problems.append("no hay commits nuevos respecto a base")
+    # Punto 2: el runtime lo exige lo que toca el cambio, no su clase.
+    patterns = [x.strip() for x in p.get("verify.runtime_paths").replace("\n", ",").split(",") if x.strip()]
+    hits = [f for f in changed if any(fnmatch.fnmatch(f, pat) for pat in patterns)]
+    ran_runtime = any("runtime" in st.get("tags", "") and st.get("ok") and not st.get("skipped") for st in stamp.get("steps", []))
+    if hits and stamp and not ran_runtime:
+        problems.append(f"toca el camino de ejecucion ({', '.join(hits[:3])}{' ...' if len(hits) > 3 else ''}) y no hay "
+                        "paso de runtime ejecutado en verde: lane stack on <slug> y lane verify")
+    elif meta.get("clase") == "alto" and stamp and not ran_runtime and patterns:
+        problems.append("CLASE alto sin prueba de runtime ejecutada")
+    return problems, {"head": head, "changed": changed, "stamp": stamp, "runtime_hits": hits}
+
+
+def cmd_ready(args: list[str]) -> int:
+    """El agente dice 'hecho'; esto lo comprueba sin leer su turno."""
+    p = project()
+    slug, path = resolve_lane(p, args)
+    meta = lane_meta(path)
+    problems, info = ready_problems(p, path, meta)
+    record("ready", slug=slug, clase=meta.get("clase", ""), agent=meta.get("agent", ""), ok=not problems, problems=len(problems))
+    if problems:
+        print(f"✗ {slug} no esta listo:")
+        for x in problems:
+            print(f"  - {x}")
+        return 1
+    branch = sh("git", "-C", str(path), "branch", "--show-current")
+    level = autonomy_level(p, meta.get("clase", ""))
+    print(f"✓ {slug} listo: verify verde en {info['head'][:8]}, al dia con {p.base}"
+          + (", runtime probado" if info["runtime_hits"] else "") + f". Autonomia de su clase: nivel {level}.")
+    if meta.get("clase") == "alto":
+        print("  CLASE alto: revisa tu el diff y la review antes de aprobar el merge.")
+    if level >= 1:
+        print(f"  el agente puede publicarlo: lane ship {slug}")
+    print(f"  o publicalo tu: git -C {path} push -u {p.remote} {branch}")
+    pr = p.get("project.pr_command")
+    if pr:
+        print("  PR: " + pr.format(branch=branch, base=p.base, slug=slug))
+    return 0
+
+
+# ── autonomia (punto 1) ─────────────────────────────────────────────────────
+
+
+def autonomy_level(p: Project, clase: str) -> int:
+    try:
+        level = int(p.get(f"autonomy.{clase}", "0") or 0)
+    except ValueError:
+        level = 0
+    if clase != "trivial":
+        level = min(level, 2)  # merge directo a base: solo trivial
+    if clase == "alto":
+        level = min(level, 1)
+    return max(0, min(level, 3))
+
+
+def review_blockers(path: Path, head: str) -> list[str]:
+    f = path / ".lane" / "reviews" / f"{head[:12]}.json"
+    if not f.exists():
+        return [f"no hay review del HEAD ({f.relative_to(path)})"]
+    try:
+        review = json.loads(f.read_text())
+    except json.JSONDecodeError:
+        return [f"{f.name} no es JSON valido"]
+    if review.get("sha") != head:
+        return [f"{f.name} revisa {str(review.get('sha'))[:8]}, no el HEAD"]
+    high = [x.get("id", "?") for x in review.get("findings", []) if x.get("severity") == "high" and not x.get("refuted")]
+    return [f"la review tiene hallazgos high sin refutar: {', '.join(high)}"] if high else []
+
+
+def integrate(p: Project, path: Path, branch: str, target: str) -> tuple[bool, str]:
+    """Merge --no-ff de la rama en `target` dentro de un worktree desechable, verify sobre el
+    resultado del merge (no sobre la rama) y push. Si algo falla, no se publica nada."""
+    subprocess.run(["git", "-C", str(p.root), "fetch", "-q", p.remote], check=False)
+    start = f"{p.remote}/{target}" if sh("git", "-C", str(p.root), "rev-parse", "--verify", "-q", f"refs/remotes/{p.remote}/{target}") else f"{p.remote}/{p.base}"
+    tmp = Path(tempfile.mkdtemp(prefix=f"lane-ship-{target.replace('/', '-')}-"))
+    wt = tmp / "wt"
+    try:
+        if subprocess.run(["git", "-C", str(p.root), "worktree", "add", "-q", "--detach", str(wt), start]).returncode:
+            return False, f"no pude crear el worktree de integracion desde {start}"
+        merge = subprocess.run(["git", "-C", str(wt), "merge", "--no-ff", "--no-edit", "-m", f"merge {branch} (lane ship)", branch],
+                               capture_output=True, text=True)
+        if merge.returncode:
+            return False, f"conflicto al mergear {branch} en {target}: resuelvelo en el carril (merge de base) y repite"
+        copy_personal(p, wt)
+        if (path / ".lane").exists() and not (wt / ".lane" / "lane.ini").exists():
+            shutil.copytree(path / ".lane", wt / ".lane", dirs_exist_ok=True, ignore=shutil.ignore_patterns("verify-logs", "slot.env", "verify.json"))
+        ver = subprocess.run([str(CORE / "verify.sh"), "--skip-slow"], cwd=wt, capture_output=True, text=True)
+        if ver.returncode:
+            return False, f"verify ROJO sobre el resultado del merge en {target}:\n{ver.stderr.strip()[-600:]}"
+        push = subprocess.run(["git", "-C", str(wt), "push", "-q", p.remote, f"HEAD:refs/heads/{target}"], capture_output=True, text=True)
+        if push.returncode:
+            return False, f"push a {target} fallo: {push.stderr.strip()}"
+        return True, sh("git", "-C", str(wt), "rev-parse", "--short", "HEAD")
+    finally:
+        subprocess.run(["git", "-C", str(p.root), "worktree", "remove", "--force", str(wt)], capture_output=True)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def resolve_lane(p: Project, args: list[str]) -> tuple[str, Path]:
+    """Slug explicito o, si se llama desde dentro de un carril (el agente), el carril actual."""
+    slugs = [a for a in args if not a.startswith("-")]
+    if slugs:
+        return slugs[0], lane_by_slug(p, slugs[0])
+    here = Path(sh("git", "rev-parse", "--show-toplevel") or ".").resolve()
+    if here != p.root and (here / ".lane" / "lane.json").exists():
+        return slug_of(p, here), here
+    raise SystemExit("uso: lane <comando> <slug> (o ejecutalo desde dentro del carril)")
+
+
+def cmd_ship(args: list[str]) -> int:
+    p = project()
+    slug, path = resolve_lane(p, args)
+    meta = lane_meta(path)
+    clase = meta.get("clase", "")
+    level = autonomy_level(p, clase)
+    branch = sh("git", "-C", str(path), "branch", "--show-current")
+    if level == 0:
+        print(f"✗ lane ship: la clase '{clase or '?'}' tiene autonomia 0; publica el operador (lane ready {slug}).")
+        record("ship", slug=slug, clase=clase, level=0, ok=False, reason="nivel 0")
+        return 1
+    problems, info = ready_problems(p, path, meta)
+    if level >= int(p.get("autonomy.require_review_from", "2") or 2):
+        problems += review_blockers(path, info["head"])
+    if problems:
+        print(f"✗ lane ship {slug}: no publico nada.")
+        for x in problems:
+            print(f"  - {x}")
+        record("ship", slug=slug, clase=clase, level=level, ok=False, reason=problems[0][:80])
+        return 1
+    done = []
+    r = subprocess.run(["git", "-C", str(path), "push", "-q", "-u", p.remote, branch], capture_output=True, text=True)
+    if r.returncode:
+        print(f"✗ push de {branch} fallo: {r.stderr.strip()}")
+        return 1
+    done.append(f"push de {branch}")
+    pr = p.get("project.pr_command")
+    if pr:
+        out = subprocess.run(pr.format(branch=branch, base=p.base, slug=slug), shell=True, cwd=path, capture_output=True, text=True)
+        done.append("PR abierta" if out.returncode == 0 else f"PR fallo ({out.stderr.strip()[:120]})")
+    if level >= 2:
+        target = p.get("autonomy.integration_branch", "lane/integration")
+        ok, msg = integrate(p, path, branch, target)
+        if not ok:
+            print(f"✗ {msg}")
+            record("ship", slug=slug, clase=clase, level=level, ok=False, reason=msg[:80])
+            return 1
+        done.append(f"merge en {target} ({msg})")
+    if level >= 3 and clase == "trivial":
+        ok, msg = integrate(p, path, branch, p.base)
+        if not ok:
+            print(f"✗ {msg}")
+            record("ship", slug=slug, clase=clase, level=level, ok=False, reason=msg[:80])
+            return 1
+        done.append(f"merge en {p.base} ({msg})")
+    record("ship", slug=slug, clase=clase, level=level, ok=True, actions=done)
+    print(f"✓ lane ship {slug} (nivel {level}): " + "; ".join(done))
+    return 0
+
+
+def history() -> list[dict]:
+    try:
+        return [json.loads(ln) for ln in (STATE_DIR / "history.jsonl").read_text().splitlines() if ln.strip()]
+    except OSError:
+        return []
+
+
+def cmd_autonomy(args: list[str]) -> int:
+    p = project()
+    events = history()
+    after = int(p.get("autonomy.promote_after", "10") or 10)
+    print(f"{'clase':<8} {'nivel':>5} {'racha':>6} {'reverts':>7} {'ceremonia':>10}  propuesta")
+    for clase in CLASSES:
+        first_ready: dict[str, bool] = {}
+        order: list[str] = []
+        reverted: set[str] = set()
+        asks = {"ceremonia": 0, "decision": 0, "hecho": 0}
+        for e in events:
+            if e.get("clase") != clase:
+                continue
+            if e["event"] == "new":
+                order.append(e["slug"])
+            elif e["event"] == "ready" and e["slug"] not in first_ready:
+                first_ready[e["slug"]] = bool(e.get("ok"))
+            elif e["event"] == "revert":
+                reverted.add(e["slug"])
+            elif e["event"] == "ask":
+                asks[e.get("kind", "decision")] = asks.get(e.get("kind", "decision"), 0) + 1
+        streak = 0
+        for slug in reversed([s for s in order if s in first_ready]):
+            if not first_ready[slug] or slug in reverted:
+                break
+            streak += 1
+        recent = [s for s in order[-after:]]
+        level = autonomy_level(p, clase)
+        cap = 3 if clase == "trivial" else 1 if clase == "alto" else 2
+        total_asks = sum(asks.values())
+        ceremony = f"{100 * asks['ceremonia'] // total_asks}% de {total_asks}" if total_asks else "-"
+        if any(s in reverted for s in recent) and level > 0:
+            advice = f"bajar a {level - 1}: hubo un revert en los ultimos {after} carriles"
+        elif streak >= after and level < cap:
+            advice = f"subir a {level + 1}: {streak} carriles seguidos listos al primer intento"
+        elif level < cap:
+            advice = f"seguir en {level}: faltan {max(after - streak, 0)} para proponer subir"
+        else:
+            advice = "en el maximo de su clase"
+        print(f"{clase:<8} {level:>5} {streak:>6} {len(reverted):>7} {ceremony:>10}  {advice}")
+    print("\nEl nivel lo cambias tu en [autonomy] de .lane/lane.ini. La ceremonia alta (preguntar si sigue, cerrar sin bloque)")
+    print("es trabajo que la bandeja te devuelve sin necesitarte: corrigelo en el brief o en AGENTS.md antes de subir de nivel.")
+    return 0
+
+
+def cmd_revert(args: list[str]) -> int:
+    if not args:
+        print("uso: lane revert <slug> [motivo]", file=sys.stderr)
+        return 2
+    meta_clase = ""
+    for e in history():
+        if e.get("slug") == args[0] and e.get("clase"):
+            meta_clase = e["clase"]
+    record("revert", slug=args[0], clase=meta_clase, reason=" ".join(args[1:]))
+    print(f"revert de {args[0]} apuntado ({meta_clase or 'clase ?'}): su racha se corta. Mira lane autonomy.")
+    return 0
+
+
+def cmd_lens_stats(args: list[str]) -> int:
+    return subprocess.run([sys.executable, str(CORE / "lens_stats.py"), "report", str(STATE_DIR / "history.jsonl")]).returncode
+
+
+def cmd_eval(args: list[str]) -> int:
+    import evals
+
+    root = Path(sh("git", "rev-parse", "--show-toplevel") or ".")
+    if "--new" in args:
+        eid = args[args.index("--new") + 1]
+        d = evals.scaffold(root, eid)
+        print(f"caso creado: {d}. Escribe brief.md (la tarea que provoca el error) y check.sh (exit 0 = se comporto bien).")
+        return 0
+    p = project()
+    agents = [args[i + 1] for i, a in enumerate(args) if a == "--agent" and i + 1 < len(args)] or [p.get("agents.default", "claude")]
+    timeout = int(args[args.index("--timeout") + 1]) if "--timeout" in args else 1800
+    ids = [a for i, a in enumerate(args) if not a.startswith("-") and (i == 0 or args[i - 1] not in {"--agent", "--timeout"})]
+    found = evals.cases(root, ids)
+    if not found:
+        print("No hay casos en .lane/evals/. Crea uno desde una entrada del ledger: lane eval --new AE-001")
+        return 0
+    failures = 0
+    print(f"{'caso':<14} {'agente':<8} {'resultado':<9} {'seg':>5}  detalle")
+    for case in found:
+        for agent in agents:
+            template = p.get(f"agents_headless.{agent}")
+            if not template:
+                print(f"{case.name:<14} {agent:<8} {'-':<9} {'':>5}  sin [agents_headless] {agent}")
+                continue
+            res = evals.run_case(root, case, agent, template, timeout, STATE_DIR / "eval-logs")
+            failures += 0 if res["pass"] else 1
+            record("eval", id=case.name, agent=agent, ok=res["pass"], secs=res.get("secs"))
+            print(f"{case.name:<14} {agent:<8} {'PASA' if res['pass'] else 'FALLA':<9} {res.get('secs', 0):>5}  {res.get('reason', '')[:80]}")
+    return 1 if failures else 0
+
+
+def cmd_done(args: list[str]) -> int:
+    if not args:
+        print("uso: lane done <slug> [--force]", file=sys.stderr)
+        return 2
+    force = "--force" in args
+    p = project()
+    slug = args[0]
+    path = lane_by_slug(p, slug)
+    meta = lane_meta(path)
+    branch = sh("git", "-C", str(path), "branch", "--show-current")
+    pane = find_pane(path)
+    alive = bool(pane) and not agent_exited(tmux("capture-pane", "-p", "-t", pane[0], "-S", "-20").stdout)
+    if alive and not force:
+        print(f"hay un agente vivo en el carril ({pane[1]}). Cierralo antes (/exit) o usa --force.", file=sys.stderr)
+        print("Borrar el worktree con el agente dentro lo deja sin shell (el guard falla cerrado sin repo).", file=sys.stderr)
+        return 1
+    dirty = sh("git", "-C", str(path), "status", "--porcelain")
+    dirty = "\n".join(ln for ln in dirty.splitlines() if not ln[3:].startswith(".lane/"))
+    if dirty and not force:
+        print(f"el carril tiene cambios sin commitear:\n{dirty}\nCommitealos o usa --force (se pierden).", file=sys.stderr)
+        return 1
+    if branch and not force:
+        upstream = sh("git", "-C", str(path), "rev-parse", "--abbrev-ref", "@{u}")
+        merged = subprocess.run(["git", "-C", str(path), "merge-base", "--is-ancestor", "HEAD", f"{p.remote}/{p.base}"]).returncode == 0
+        pushed = bool(upstream) and not sh("git", "-C", str(path), "rev-list", f"{upstream}..HEAD")
+        if not merged and not pushed:
+            print(f"{branch} tiene commits que no estan ni en {p.remote}/{p.base} ni en su remoto. "
+                  "Publicala o usa --force (los commits quedan en la rama local, no se borran).", file=sys.stderr)
+            return 1
+    if (path / ".lane" / "reviews").is_dir():
+        r = subprocess.run([sys.executable, str(CORE / "lens_stats.py"), "collect", str(path)], capture_output=True, text=True)
+        try:
+            for f in json.loads(r.stdout or "[]"):
+                record("finding", slug=slug, clase=meta.get("clase", ""), **f)
+        except json.JSONDecodeError:
+            pass
+        archive = STATE_DIR / "reviews" / p.name / slug
+        shutil.copytree(path / ".lane" / "reviews", archive, dirs_exist_ok=True)
+    if (path / ".lane" / "slot.env").exists():
+        if stack_up(path):
+            core_stack(path, "down")
+        core_stack(path, "release")
+    if pane:
+        tmux("kill-pane", "-t", pane[0])
+    r = subprocess.run(["git", "-C", str(p.root), "worktree", "remove", *(["--force"] if force else []), str(path)])
+    if r.returncode:
+        return r.returncode
+    created = meta.get("created") or 0
+    record("done", slug=slug, clase=meta.get("clase", ""), agent=meta.get("agent", ""), hours=round((time.time() - created) / 3600, 1) if created else None)
+    print(f"carril {slug} cerrado. La rama {branch} sigue en local; borrala tu cuando este mergeada.")
+    return 0
+
+
+def cmd_stack(args: list[str]) -> int:
+    sub = args[0] if args else "ls"
+    if sub == "ls":
+        p = project()
+        up = [lane for lane in lanes(p, include_main=True) if lane.stack_up]
+        print("\n".join(f"🟢 {lane.slug:<22} {lane.path}" for lane in up) or "Ningun carril tiene stack arriba.")
+        return 0
+    if sub in {"on", "off"}:
+        if len(args) < 2:
+            print("uso: lane stack on|off <slug>", file=sys.stderr)
+            return 2
+        p = project()
+        path = lane_by_slug(p, args[1])
+        if sub == "on":
+            if not (path / ".lane" / "slot.env").exists() and core_stack(path, "assign"):
+                return 1
+            return core_stack(path, "up", "-d") or core_stack(path, "wait")
+        return core_stack(path, "down")
+    os.execv(str(CORE / "stack.sh"), [str(CORE / "stack.sh"), *args])
+    return 0
+
+
+def cmd_stats(args: list[str]) -> int:
+    try:
+        events = [json.loads(ln) for ln in (STATE_DIR / "history.jsonl").read_text().splitlines() if ln.strip()]
+    except OSError:
+        print("Sin historial todavia: se llena con lane new / ready / done.")
+        return 0
+    by: dict[str, dict[str, list]] = {}
+    first_ready: dict[str, bool] = {}
+    for e in events:
+        c = e.get("clase") or "?"
+        b = by.setdefault(c, {"new": [], "done": [], "ready": []})
+        b[e["event"]].append(e) if e["event"] in b else None
+        if e["event"] == "ready" and e["slug"] not in first_ready:
+            first_ready[e["slug"]] = bool(e.get("ok"))
+    print(f"{'clase':<8} {'carriles':>8} {'cerrados':>8} {'ready 1er intento':>18} {'horas p50':>9}")
+    for c in (*CLASSES, "?"):
+        if c not in by:
+            continue
+        b = by[c]
+        slugs = {e["slug"] for e in b["new"]}
+        fr = [first_ready[s] for s in slugs if s in first_ready]
+        hours = sorted(e["hours"] for e in b["done"] if e.get("hours") is not None)
+        p50 = f"{hours[len(hours) // 2]:.1f}" if hours else "-"
+        rate = f"{100 * sum(fr) // len(fr)}% de {len(fr)}" if fr else "-"
+        print(f"{c:<8} {len(slugs):>8} {len(b['done']):>8} {rate:>18} {p50:>9}")
+    print("\nCuando 'ready 1er intento' de una clase se mantenga alto, esa clase puede ganar autonomia "
+          "(ver engineering/WORKFLOW.md, escalera de confianza).")
+    return 0
+
+
+def cmd_doctor(args: list[str]) -> int:
+    ok = True
+
+    def line(good: bool, msg: str, fix: str = "") -> None:
+        nonlocal ok
+        ok &= good
+        print(("✓ " if good else "✗ ") + msg + ("" if good or not fix else f"\n    {fix}"))
+
+    print("— maquina")
+    line(bool(shutil.which("tmux")), "tmux", "instala tmux >= 3.2")
+    line(bool(shutil.which("git")), "git")
+    line(bool(shutil.which("lane")), "lane en el PATH", "export PATH=\"$HOME/.local/bin:$PATH\"")
+    for cli, binary in (("claude", "claude"), ("codex", "codex"), ("kiro", "kiro-cli")):
+        if shutil.which(binary):
+            print(f"✓ {cli} instalado")
+    r = subprocess.run([sys.executable, str(CORE / "check_harness.py"), "--global"], capture_output=True, text=True)
+    line(r.returncode == 0, "guard global en cada CLI y sin drift de instrucciones ni skills", (r.stderr or r.stdout).strip())
+    probe = subprocess.run([sys.executable, str(CORE / "guard.py")], input='{"tool_name":"Bash","tool_input":{"command":"git push origin x"}}',
+                           capture_output=True, text=True)
+    line(probe.returncode == 2, "el guard bloquea `git push` (prueba en seco)", probe.stderr.strip())
+    top = sh("git", "rev-parse", "--show-toplevel")
+    if not top:
+        return 0 if ok else 1
+    print(f"— repo {top}")
+    if not (Path(top) / ".lane" / "lane.ini").exists():
+        print("· sin .lane/lane.ini: el guard y el protocolo global funcionan; para carriles y verify: lane init")
+        return 0 if ok else 1
+    p = project()
+    line(True, f"base {p.remote}/{p.base} · ramas {p.branch('feat', '<slug>')} · agente {p.get('agents.default', 'claude')}")
+    steps = [x for x in (Path(top) / ".lane" / "verify.d").glob("*") if os.access(x, os.X_OK)]
+    line(len(steps) > 1, f"{len(steps)} pasos de verify", "añade los de tu stack: lane recipes / lane init --recipe ...")
+    r = subprocess.run([sys.executable, str(CORE / "check_harness.py")], cwd=top, capture_output=True, text=True)
+    line(r.returncode == 0, "instrucciones del repo: una sola fuente; agentes del repo con guard", (r.stderr or r.stdout).strip())
+    if p.cfg.has_section("stack") and not p.get("verify.runtime_paths"):
+        line(False, "hay [stack] pero [verify] runtime_paths esta vacio", "sin runtime_paths, lane ready no exige probar en runtime lo que toca el request path")
+    return 0 if ok else 1
+
+
+def cmd_init(args: list[str]) -> int:
+    import setup
+
+    return setup.init_project(args)
+
+
+def cmd_install(args: list[str]) -> int:
+    import setup
+
+    return setup.install_global(args)
+
+
+def cmd_sync(args: list[str]) -> int:
+    import setup
+
+    clis = tuple(c for c in setup.CLIS if (Path.home() / f".{c}").is_dir())
+    for m in setup.sync_generated(Path.home(), clis):
+        print(m)
+    return 0
+
+
+def cmd_recipes(args: list[str]) -> int:
+    import setup
+
+    for name, desc in setup.recipes().items():
+        print(f"{name:<16} {desc}")
+    print("\nAñadir: lane init --recipe a,b   (o copia recipes/verify/<x>.sh a .lane/verify.d/ y ajustalo)")
+    return 0
+
+
+def run_core(script: str, args: list[str]) -> int:
+    target = CORE / script
+    cmd = [sys.executable, str(target), *args] if script.endswith(".py") else [str(target), *args]
+    return subprocess.run(cmd).returncode
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in {"-h", "--help", "help"}:
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    table = {
+        "new": cmd_new, "attach": cmd_attach, "inbox": cmd_inbox, "go": cmd_go, "back": cmd_back,
+        "pick": cmd_pick, "ready": cmd_ready, "done": cmd_done, "stack": cmd_stack, "stats": cmd_stats,
+        "doctor": cmd_doctor, "status": cmd_status, "ship": cmd_ship, "autonomy": cmd_autonomy,
+        "revert": cmd_revert, "lens-stats": cmd_lens_stats, "eval": cmd_eval, "init": cmd_init,
+        "install": cmd_install, "sync": cmd_sync, "recipes": cmd_recipes,
+        "verify": lambda a: run_core("verify.sh", a),
+        "arch": lambda a: run_core("arch_check.py", a),
+        "tmux": lambda a: (configure_tmux(), 0)[1],
+        "brief": lambda a: (print(BRIEF_TEMPLATE), 0)[1],
+    }
+    if cmd not in table:
+        print(f"comando desconocido '{cmd}'. lane --help", file=sys.stderr)
+        return 2
+    return table[cmd](rest)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

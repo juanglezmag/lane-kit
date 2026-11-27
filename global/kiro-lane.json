@@ -1,0 +1,20 @@
+{
+  "name": "lane",
+  "description": "Agente generico de carril: protocolo lane global + AGENTS.md del repo, guard en cada comando.",
+  "prompt": "Las reglas no viven en este prompt: viven en el protocolo global de lane y en el AGENTS.md del repo (cargados), y las hacen cumplir el guard y lane verify. Si discrepan, manda el repo. Usa /poteto-mode si esta instalado para elegir el playbook. Cierra cada turno con el bloque ESTADO / TE NECESITO / EVIDENCIA.",
+  "tools": ["read", "write", "shell", "grep", "glob", "thinking", "subagent"],
+  "allowedTools": ["read", "write", "shell", "grep", "glob", "subagent"],
+  "resources": [
+    "file://{{LANE_HOME}}/global/AGENTS.md",
+    "file://AGENTS.md"
+  ],
+  "hooks": {
+    "preToolUse": [
+      { "matcher": "shell", "command": "python3 {{LANE_HOME}}/core/guard.py" },
+      { "matcher": "use_aws", "command": "python3 {{LANE_HOME}}/core/guard.py" }
+    ]
+  },
+  "toolsSettings": {
+    "shell": { "allowedCommands": [".*"], "autoAllowReadonly": true }
+  }
+}
