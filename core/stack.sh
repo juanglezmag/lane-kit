@@ -22,6 +22,10 @@ common="$(git rev-parse --path-format=absolute --git-common-dir)"
 main="$(git worktree list --porcelain | sed -n '1s/^worktree //p')"
 core="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 cfg() { python3 "$core/lanecfg.py" get "$1" "${2:-}"; }
+# flock(1) no existe en macOS. Python toma el mismo flock(2) sobre el fd heredado: el bloqueo es de la
+# descripcion abierta (compartida con este shell), asi que sigue puesto al salir python y se suelta igual.
+lock_fd9() { python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'; }
+unlock_fd9() { python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_UN)'; }
 slot_file="$root/.lane/slot.env"
 registry="$common/lane-slots"
 project_name="$(cfg project.name "$(basename "$main")")"
@@ -42,7 +46,7 @@ assign() {
   mkdir -p "$root/.lane"
   if [[ ! -f "$slot_file" ]]; then
     exec 9>"${registry}.lock"
-    flock 9
+    lock_fd9
     touch "$registry"
     local live n
     live="$(mktemp)"
@@ -62,7 +66,7 @@ assign() {
       done < <(port_map stack.slot_ports)
       echo "LANE_LOG_DIR=${HOME}/.lane-logs/$(basename "$root")"
     } >"$slot_file"
-    flock -u 9
+    unlock_fd9
   fi
   link_from_main
   info
@@ -92,7 +96,7 @@ release() {
     exit 1
   fi
   exec 9>"${registry}.lock"
-  flock 9
+  lock_fd9
   local rest
   rest="$(mktemp)"
   grep -vF " ${root}" "$registry" >"$rest" || true
@@ -148,16 +152,18 @@ fresh() {
   read -r -a paths <<<"$(cfg stack.build_paths | tr ',' ' ')"
   ((${#paths[@]})) || { echo "fresh: sin [stack] build_paths; no se comprueba"; return 0; }
   code_ts="$(git -C "$root" log -1 --format=%ct -- "${paths[@]}" 2>/dev/null || echo 0)"
-  newest_dirty="$(git -C "$root" status --porcelain -- "${paths[@]}" | awk '{print $2}' | xargs -r stat -c %Y 2>/dev/null | sort -n | tail -1)"
+  # Portable (macOS/Linux): sin `stat -c` ni `date -d`, que son solo de GNU.
+  newest_dirty="$(git -C "$root" status --porcelain -- "${paths[@]}" | awk '{print $NF}' |
+    python3 -c 'import os, sys; r = sys.argv[1]; ps = [os.path.join(r, p) for p in sys.stdin.read().split()]; print(max([int(os.path.getmtime(p)) for p in ps if os.path.exists(p)] or [0]))' "$root")"
   [[ -n "$newest_dirty" && "$newest_dirty" -gt "${code_ts:-0}" ]] && code_ts="$newest_dirty"
-  while read -r svc; do
+  # Una linea `<svc> <epoch>` por servicio construido (ver image_ts.py: containerd, sin date -d, sin imagenes descargadas).
+  while read -r svc img_ts; do
     [[ -z "$svc" ]] && continue
-    img_ts="$(docker inspect -f '{{.Created}}' "$("${cmd[@]}" images -q "$svc" 2>/dev/null | head -1)" 2>/dev/null | xargs -r -I{} date -d {} +%s || echo 0)"
     if [[ -n "$img_ts" && "$img_ts" -lt "${code_ts:-0}" ]]; then
       echo "VIEJA: la imagen de '$svc' es anterior al ultimo cambio en ${paths[*]}" >&2
       stale=1
     fi
-  done < <("${cmd[@]}" config --services 2>/dev/null)
+  done < <("${cmd[@]}" config --format json 2>/dev/null | python3 "$core/image_ts.py" || true)
   if ((stale)); then
     echo "help: lane stack up -d --build   (sin esto, la evidencia de runtime es del codigo viejo)" >&2
     return 1
