@@ -9,7 +9,7 @@ Global (`install.sh` / `lane install`):
   --skills-from DIR      enlaza cada skill de DIR en los demas CLIs (una sola fuente)
 
 Proyecto (`lane init`): .lane/ (config, verify.d), AGENTS.md del proyecto, CLAUDE.md -> @AGENTS.md,
-recetas de verify y, si se pide, engineering/. No pisa nada existente.
+recetas de verify. No pisa nada existente.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from pathlib import Path
 KIT = Path(__file__).resolve().parent.parent
 CODEX_BEGIN = "<!-- >>> lane (generado desde lane-kit/global/AGENTS.md; no editar: lane sync) -->"
 CODEX_END = "<!-- <<< lane -->"
-RECIPE_ORDER = {"python-lint": 10, "python-tests": 20, "arch": 30, "node": 40, "runtime-compose": 50}
+RECIPE_ORDER = {"python-lint": 10, "python-tests": 20, "node": 40, "runtime-compose": 50}
 CLIS = ("claude", "codex", "kiro")
 
 
@@ -199,13 +199,6 @@ def init_project(args: list[str]) -> int:
     files: dict[str, Path] = {p.relative_to(KIT / "project").as_posix(): p for p in (KIT / "project").rglob("*") if p.is_file()}
     for r in wanted:
         files[f".lane/verify.d/{RECIPE_ORDER.get(r, 60):02d}-{r}.sh"] = KIT / "recipes" / "verify" / f"{r}.sh"
-    if "--engineering" in args:
-        for p in (KIT / "recipes" / "engineering").glob("*.md"):
-            files[f"engineering/{p.name}"] = p
-    if "--vendor" in args:
-        for p in (KIT / "core").glob("*"):
-            if p.is_file() and p.suffix in {".py", ".sh"} and p.name != "setup.py":
-                files[f".lane/core/{p.name}"] = p
 
     created, skipped, notes = [], [], []
     for rel, src in sorted(files.items()):
@@ -229,22 +222,11 @@ def init_project(args: list[str]) -> int:
         claude.write_text("@AGENTS.md\n\n" + claude.read_text())
         notes.append("CLAUDE.md: @AGENTS.md anadido al principio; mueve sus reglas a AGENTS.md")
 
-    if "--personal" in args:
-        common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-        roots = sorted({r.split("/")[0] if r.split("/")[0] in {".lane", "engineering"} else r for r in created})
-        exclude = common / "info" / "exclude"
-        exclude.parent.mkdir(parents=True, exist_ok=True)
-        lines = exclude.read_text().splitlines() if exclude.exists() else []
-        if "# >>> lane (modo personal)" not in lines:
-            exclude.write_text("\n".join([*lines, "# >>> lane (modo personal)", *[f"/{r}" for r in roots], "# <<< lane"]) + "\n")
-        (common / "lane-personal").write_text("\n".join(roots) + "\n")
-        notes.append("modo personal: fuera de git; lane new lo copia a cada carril")
-
     print(f"lane init en {repo} · base {values['BASE']} · agente {values['AGENT']}")
     print(f"  creados: {len(created)}" + (f" · ya existian: {', '.join(skipped)}" if skipped else ""))
     for n in notes:
         print(f"  {n}")
-    print("\nSiguiente: rellena AGENTS.md, ajusta .lane/lane.ini ([verify] runtime_paths, [stack], [arch]) y `lane verify`.")
+    print("\nSiguiente: rellena AGENTS.md, ajusta .lane/lane.ini ([verify] runtime_paths, [stack]) y `lane verify`.")
     if not wanted:
         print(f"Recetas de verify: lane init --recipe <{'|'.join(recipes())}>")
     return 0

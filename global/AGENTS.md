@@ -40,9 +40,9 @@ comando, no esta prohibido: reescribelo como indica.
 
 ## Publicar
 
-`lane ship` es el unico camino para que publiques tu. Comprueba el nivel de autonomia de la clase
-del carril, el verify en HEAD, el runtime si toca y la review, y hace solo lo que ese nivel permite.
-Si dice que no, no lo intentes por otra via: termina el turno con el bloque de cierre.
+`lane ship` es el unico camino para que publiques: comprueba lo mismo que `lane ready` (verify en
+HEAD, runtime si toca, base integrada), hace push y abre la PR. Nunca mergea. Si dice que no, no lo
+intentes por otra via.
 
 ## Escalar
 
@@ -53,7 +53,8 @@ No termines un turno para preguntar "¿continuo?" sobre trabajo que cabe en el b
 ## Cierre de cada turno
 
 Termina un turno solo si esta hecho y verificado, si necesitas una decision de la lista anterior,
-o tras 3 fallos. Cierra SIEMPRE con este bloque, al final y sin nada detras:
+o tras 3 fallos. Cierra SIEMPRE con este bloque, al final y sin nada detras. Es lo que lee quien te
+lleva (el mate o el operador) sin abrir tu panel:
 
 ```
 ESTADO       hecho | bloqueado | necesito decision
@@ -61,25 +62,12 @@ TE NECESITO  <la decision concreta y tu recomendacion; o "nada">
 EVIDENCIA    verify: verde <sha> | rojo <paso> | no ejecutado · runtime: <lo observado | n/a>
 ```
 
-`lane` mide cuantas de tus peticiones son decisiones de verdad y cuantas ceremonia ("¿sigo?",
-"nada" con la tarea a medias). La ceremonia te quita autonomia.
-
 ## Si revisas una rama
 
-Ejecuta primero `lane verify` y cita la salida: la evidencia ejecutada pesa mas que la opinion.
-Escribe los hallazgos en `.lane/reviews/<sha corto del HEAD revisado>.json`:
-
-```json
-{"sha": "<sha completo>", "reviewer": "<agente o lente>",
- "findings": [{"id": "F1", "lens": "seguridad", "severity": "high|medium|low",
-               "file": "src/x.py", "line": 42, "summary": "...", "refuted": false}]}
-```
-
-Un hallazgo grave necesita un escenario concreto de fallo; si al intentar construirlo no se
-sostiene, marcalo `"refuted": true`. `lane lens-stats` mide que lentes acaban cambiando codigo.
+Ejecuta primero `lane verify` y cita la salida: la evidencia ejecutada pesa mas que la opinion. Un
+hallazgo grave necesita un escenario concreto de fallo; si al construirlo no se sostiene, descartalo.
 
 ## Cuando te equivocas
 
-Si te corrigen algo que ya habia pasado, propon una entrada para `engineering/LEDGER.md` (Hecho,
-Regla, Control) con el control de mayor nivel posible: arquitectura > tipo > lint > test > doc.
-Si el error se puede reproducir, propon tambien su eval en `.lane/evals/<ID>/` (`lane eval`).
+Si te corrigen algo que ya habia pasado, propon el control que lo impide la proxima vez, del mayor
+nivel posible: arquitectura > tipo > lint > test (un paso en `.lane/verify.d/`) > regla del guard > doc.

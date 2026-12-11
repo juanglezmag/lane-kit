@@ -1,6 +1,7 @@
 """El guard: lo irreversible se bloquea en los tres CLIs y lo reversible pasa (casos sacados de sesiones reales)."""
 
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -88,6 +89,26 @@ class Irreversible(unittest.TestCase):
         for cmd in self.allowed:
             with self.subTest(cmd=cmd):
                 guard.check(cmd)
+
+
+class MateRole(unittest.TestCase):
+    def test_only_the_mate_runs_lanes(self):
+        lane_cmds = ["lane new feat x --brief-file b.md", "lane done x", "lane tell x 'sigue'", "lane stack on x"]
+        for cmd in lane_cmds:
+            with self.subTest(cmd=cmd), self.assertRaises(guard.Blocked):
+                guard.check(cmd)
+        with self.assertRaises(guard.Blocked):
+            guard.check("LANE_ROLE=mate lane new feat x -")  # un carril no se hace pasar por el mate
+        old = os.environ.get("LANE_ROLE")
+        os.environ["LANE_ROLE"] = "mate"
+        try:
+            for cmd in lane_cmds + ["lane watch --timeout 600", "lane peek x -n 30", "lane ship x"]:
+                with self.subTest(cmd=cmd):
+                    guard.check(cmd)
+            with self.assertRaises(guard.Blocked):
+                guard.check("lane done x --force")
+        finally:
+            os.environ.pop("LANE_ROLE") if old is None else os.environ.__setitem__("LANE_ROLE", old)
 
 
 class Heredocs(unittest.TestCase):

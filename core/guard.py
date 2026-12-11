@@ -482,15 +482,22 @@ def _stack(argv: list[str], depth: int) -> None:
 
 
 def _lane(argv: list[str], depth: int) -> None:
+    # El mate (ventana abierta por `lane mate`, que exporta LANE_ROLE=mate al proceso del agente)
+    # lleva los carriles; un agente de carril no. La variable se lee del entorno del hook, no del
+    # comando, asi que `LANE_ROLE=mate lane new` desde un carril no la falsifica.
+    mate = os.environ.get("LANE_ROLE") == "mate"
     sub = argv[1:2]
-    if sub in (["new"], ["done"], ["attach"], ["resume"], ["init"], ["eval"]):
-        raise Blocked(f"lane {sub[0]} crea, borra o arranca carriles o agentes (gasta creditos); lo lanza el operador")
+    if sub == ["done"] and "--force" in argv:
+        raise Blocked("lane done --force tira cambios o commits sin publicar; lo decide el operador")
+    if sub in (["new"], ["done"], ["attach"], ["tell"], ["mate"]) and not mate:
+        raise Blocked(f"lane {sub[0]} lleva carriles o agentes (gasta creditos); lo hace el mate o el operador")
+    if sub == ["init"]:
+        raise Blocked("lane init escribe la configuracion del repo; lo lanza el operador")
     if sub == ["stack"]:
-        if argv[2:3] in (["on"], ["off"], ["release"]):
-            raise Blocked(f"lane stack {argv[2]} actua sobre stacks de otros carriles; lo lanza el operador")
+        if argv[2:3] in (["on"], ["off"], ["release"]) and not mate:
+            raise Blocked(f"lane stack {argv[2]} actua sobre stacks de otros carriles; lo hace el mate o el operador")
         _stack(["stack.sh", *argv[2:]], depth)
-    # `lane ship` pasa: es el camino controlado; el propio ship comprueba nivel de autonomia,
-    # verify en HEAD y review antes de publicar nada.
+    # `lane ship` pasa: solo publica una rama que `lane ready` aprueba y nunca mergea.
 
 
 # ── AWS ─────────────────────────────────────────────────────────────────────

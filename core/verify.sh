@@ -18,7 +18,7 @@
 # en el sello y `lane ready` lo exige en los carriles de CLASE alto.
 #
 # Salida: exit 0 y "=== OK: N pasos verdes ===", o exit 1 y la lista de pasos rojos.
-# Cada paso recibe LANE_ROOT (raiz del repo), LANE_CORE (scripts del kit: arch_check.py, stack.sh...)
+# Cada paso recibe LANE_ROOT (raiz del repo), LANE_CORE (scripts del kit: stack.sh...)
 # y LANE_SLOT_ENV si el carril tiene stack propio. Corre con cwd en la raiz.
 
 set -uo pipefail
