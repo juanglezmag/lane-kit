@@ -50,7 +50,9 @@ done
 
 step_tags() { sed -n 's/^# *lane:tags=//p' "$1" | head -1; }
 
-mapfile -t steps < <(find "$DIR" -maxdepth 1 -type f -perm -u+x ! -name '*.example' 2>/dev/null | sort)
+# Sin mapfile: macOS trae bash 3.2
+steps=()
+while IFS= read -r s; do steps+=("$s"); done < <(find "$DIR" -maxdepth 1 -type f -perm -u+x ! -name '*.example' 2>/dev/null | sort)
 if ((${#steps[@]} == 0)); then
   echo "error: no hay pasos de verificacion en .lane/verify.d/." >&2
   echo "help: lane init --recipe python-tests (lista: lane recipes)" >&2
