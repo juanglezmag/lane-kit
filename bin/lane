@@ -866,8 +866,10 @@ def cmd_mate(args: list[str]) -> int:
     existing = [t for t, name, cwd in (ln.split("\t") for ln in panes.splitlines()) if name == MATE_WINDOW and cwd == str(p.root)]
     if not existing:
         agent = args[args.index("--agent") + 1] if "--agent" in args else p.get("mate.agent", "claude")
-        prompt = (f"Eres el mate de {p.name}. Lee {MATE_ROLE} entero antes de nada: tu rol manda sobre el "
-                  "protocolo de carril. Despues haz su arranque y presentate en una linea.")
+        local = p.root / ".lane" / "mate.md"
+        prompt = (f"Eres el mate de {p.name}. Lee {MATE_ROLE} entero antes de nada: tu rol manda sobre el protocolo de carril."
+                  + (f" Despues lee {local}: lo especifico de este repo, que manda sobre el general." if local.exists() else "")
+                  + " Luego haz su arranque y presentate en una linea.")
         session = launch(p, MATE_WINDOW, p.root, agent_command(p, agent, prompt, p.root), env="export LANE_ROLE=mate; ")
         existing = [f"{session}:{MATE_WINDOW}"]
         print(f"mate ({agent}) abierto en tmux {existing[0]}")
