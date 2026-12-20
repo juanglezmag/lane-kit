@@ -2,12 +2,12 @@
 """lane: carriles de agentes en paralelo y un mate que los lleva por ti.
 
 Mate (hablas con un agente; el lanza, vigila y cierra los carriles):
-  lane mate [--agent A]           abre (o vuelve a) la ventana del mate en tmux
+  lane mate [--agent A]           abre (o vuelve a) la ventana del mate en el multiplexor
   lane watch [--timeout s]        duerme sin gastar tokens hasta que un carril te espera o termina
   lane peek <slug> [-n N]         ultimas lineas del panel de un carril
   lane tell <slug> <texto...>     escribe en el panel de un carril y pulsa Enter
 
-Carriles (un worktree + una ventana tmux + un agente por tarea):
+Carriles (un worktree + una ventana del multiplexor ([mux] backend, tmux por defecto) + un agente por tarea):
   lane new <feat|fix|chore|spike> <slug> [--agent A] [--stack] (--brief "..." | --brief-file F | -)
   lane attach <rama> [--agent A] [--stack] [--brief ...]
   lane inbox [--all] [--json] · lane go <slug> · lane back · lane brief
@@ -44,6 +44,9 @@ KIT = Path(os.path.realpath(__file__)).parent.parent
 CORE = KIT / "core"
 sys.path.insert(0, str(CORE))
 sys.dont_write_bytecode = True
+import lanecfg  # noqa: E402
+import mux as muxlib  # noqa: E402
+
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "lane"
 WORKING_WINDOW_S = int(os.environ.get("LANE_WORKING_WINDOW", "20"))
 TYPES = ("feat", "fix", "chore", "spike")
@@ -101,6 +104,7 @@ class Project:
     prefix: str
     session: str
     cfg: configparser.ConfigParser
+    _mux: muxlib.Mux | None = None
 
     def get(self, key: str, default: str = "") -> str:
         section, _, k = key.partition(".")
@@ -113,6 +117,12 @@ class Project:
     def branch(self, kind: str, slug: str) -> str:
         return f"{self.prefix}/{kind}/{slug}" if self.prefix else f"{kind}/{slug}"
 
+    @property
+    def mux(self) -> muxlib.Mux:
+        if self._mux is None:
+            self._mux = muxlib.get(lanecfg.mux_settings(self.cfg)["backend"])
+        return self._mux
+
 
 def project() -> Project:
     root = main_worktree()
@@ -124,7 +134,7 @@ def project() -> Project:
         base=cfg.get("project", "base", fallback="main").strip(),
         remote=cfg.get("project", "remote", fallback="origin").strip(),
         prefix=cfg.get("project", "branch_prefix", fallback="").strip(),
-        session=cfg.get("tmux", "session", fallback=name).strip() or name,
+        session=(cfg.get("mux", "session", fallback="") or cfg.get("tmux", "session", fallback=name)).strip() or name,
         cfg=cfg,
     )
 
@@ -176,11 +186,15 @@ def opening_prompt(brief: str) -> str:
     )
 
 
-# ── tmux ────────────────────────────────────────────────────────────────────
+# ── multiplexor (core/mux.py) ───────────────────────────────────────────────
 
 
-def tmux(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["tmux", *args], capture_output=True, text=True)
+def any_mux() -> muxlib.Mux:
+    """El mux del repo si estamos en uno con lane.ini; si no, el de `auto` (lane back, lane tmux)."""
+    try:
+        return project().mux
+    except SystemExit:
+        return muxlib.get("auto")
 
 
 def agent_command(p: Project, agent: str, prompt: str, worktree: Path) -> list[str]:
@@ -208,38 +222,18 @@ def launch(p: Project, slug: str, path: Path, command: list[str], env: str = "")
     # y puedes relanzarlo con la flecha arriba.
     inner = " ".join(shlex.quote(c) for c in command)
     shell_cmd = f"{env}{inner}; echo; echo '{EXIT_MARK}. Relanzalo o cierra con: lane done {slug}'; exec $SHELL"
-    current = tmux("display-message", "-p", "#S").stdout.strip() if os.environ.get("TMUX") else ""
-    session = current or p.session
-    if current or tmux("has-session", "-t", p.session).returncode == 0:
-        tmux("new-window", "-d", "-t", f"{session}:", "-n", slug, "-c", str(path), "bash", "-lc", shell_cmd)
-    else:
-        tmux("new-session", "-d", "-s", p.session, "-n", slug, "-c", str(path), "bash", "-lc", shell_cmd)
-        session = p.session
-    configure_tmux()
+    session = p.mux.launch(p.session, slug, path, shell_cmd)
+    configure_mux(p.mux)
     return session
 
 
-def configure_tmux() -> None:
-    me = shutil.which("lane") or os.path.realpath(__file__)
-    segment = f"#({me} status --tmux) "
-    current = tmux("show-options", "-gv", "status-right").stdout.rstrip("\n")
-    if segment not in current:
-        tmux("set-option", "-g", "status-right", segment + current)
-    tmux("set-option", "-g", "status-right-length", "160")
-    tmux("set-option", "-g", "status-interval", "10")
-    tmux("bind-key", "i", "display-popup", "-E", "-w", "90%", "-h", "60%", f"{me} pick")
-    tmux("bind-key", "b", "run-shell", f"{me} back")
+def configure_mux(m: muxlib.Mux) -> None:
+    m.configure(shutil.which("lane") or os.path.realpath(__file__))
 
 
-def find_pane(path: Path) -> tuple[str, str] | None:
-    """(destino sesion:ventana.panel, comando en primer plano) del panel abierto en el worktree."""
-    listing = tmux("list-panes", "-a", "-F", "#{session_name}:#{window_index}.#{pane_index}\t#{pane_current_path}\t#{pane_current_command}")
-    p = str(path)
-    for line in listing.stdout.splitlines():
-        target, cwd, command = (line.split("\t") + ["", ""])[:3]
-        if cwd == p or cwd.startswith(p + "/"):
-            return target, command
-    return None
+def find_pane(p: Project, path: Path) -> tuple[str, str] | None:
+    """(target, comando en primer plano) del panel abierto en el worktree."""
+    return p.mux.find_pane(path)
 
 
 # ── estado de un carril ─────────────────────────────────────────────────────
@@ -356,12 +350,12 @@ def lanes(p: Project, include_main: bool = False) -> list[Lane]:
         if path == p.root and not include_main:
             continue
         meta = lane_meta(path)
-        pane = find_pane(path)
+        pane = find_pane(p, path)
         if pane is None:
             state, ask, idle = NONE, "", 0.0
         else:
             target, foreground = pane
-            text = tmux("capture-pane", "-p", "-t", target, "-S", "-80").stdout
+            text = p.mux.capture(target, 80)
             digest = hashlib.sha1(text.encode()).hexdigest()
             entry = cache.get(str(path), {})
             if entry.get("hash") != digest:
@@ -462,7 +456,7 @@ def cmd_new(args: list[str]) -> int:
     extra = ""
     if fields["CLASE"] == "alto":
         extra = "\nCLASE alto: el agente hace /architect e /interrogate antes de escribir codigo, y el merge exige tu aprobacion."
-    print(f"carril {slug} ({fields['CLASE']}, {agent}) en tmux {session}:{slug}, rama {branch}.{extra}")
+    print(f"carril {slug} ({fields['CLASE']}, {agent}) en {p.mux.name} {session}:{slug}, rama {branch}.{extra}")
     return 0
 
 
@@ -496,7 +490,7 @@ def cmd_attach(args: list[str]) -> int:
         assign_stack(path)
     prompt = opening_prompt(brief) if brief else "Retomas esta rama. Lee AGENTS.md y el historial (git log) y espera instrucciones."
     session = launch(p, slug, path, agent_command(p, agent, prompt, path))
-    print(f"carril {slug} enganchado a {branch} en tmux {session}:{slug}")
+    print(f"carril {slug} enganchado a {branch} en {p.mux.name} {session}:{slug}")
     return 0
 
 
@@ -559,34 +553,15 @@ def cmd_go(args: list[str]) -> int:
         return 2
     p = project()
     path = lane_by_slug(p, args[0])
-    pane = find_pane(path)
+    pane = find_pane(p, path)
     if pane is None:
         print(f"el carril {args[0]} no tiene panel abierto. Relanza el agente en {path}.", file=sys.stderr)
         return 1
-    target = pane[0]
-    session, window = target.split(":", 1)[0], target.rsplit(".", 1)[0]
-    if os.environ.get("TMUX"):
-        here = tmux("display-message", "-p", "#{session_name}:#{window_index}.#{pane_index}").stdout.strip()
-        if here and here != target:
-            tmux("set-option", "-g", "@lane_back", here)
-        tmux("select-window", "-t", window)
-        tmux("select-pane", "-t", target)
-        tmux("switch-client", "-t", session)
-        return 0
-    tmux("select-window", "-t", window)
-    os.execvp("tmux", ["tmux", "attach", "-t", session])
-    return 0
+    return p.mux.focus(pane[0])
 
 
 def cmd_back(args: list[str]) -> int:
-    target = tmux("show-options", "-gqv", "@lane_back").stdout.strip()
-    if not target:
-        tmux("display-message", "lane: no hay panel al que volver")
-        return 1
-    tmux("switch-client", "-t", target.split(":", 1)[0])
-    tmux("select-window", "-t", target.rsplit(".", 1)[0])
-    tmux("select-pane", "-t", target)
-    return 0
+    return any_mux().back()
 
 
 def changed_files(p: Project, path: Path) -> list[str]:
@@ -710,9 +685,9 @@ def cmd_done(args: list[str]) -> int:
         if stack_up(path):
             core_stack(path, "down")
         core_stack(path, "release")
-    pane = find_pane(path)
+    pane = find_pane(p, path)
     if pane:
-        tmux("kill-pane", "-t", pane[0])
+        p.mux.kill(pane[0])
     r = subprocess.run(["git", "-C", str(p.root), "worktree", "remove", *(["--force"] if force else []), str(path)])
     if r.returncode:
         return r.returncode
@@ -751,7 +726,8 @@ def cmd_doctor(args: list[str]) -> int:
         print(("✓ " if good else "✗ ") + msg + ("" if good or not fix else f"\n    {fix}"))
 
     print("— maquina")
-    line(bool(shutil.which("tmux")), "tmux", "instala tmux >= 3.2")
+    m = any_mux()
+    line(m.available(), f"multiplexor: {m.name}", "instala tmux >= 3.2" if m.name == "tmux" else f"instala {m.name} o usa [mux] backend = tmux")
     line(bool(shutil.which("git")), "git")
     line(bool(shutil.which("lane")), "lane en el PATH", "export PATH=\"$HOME/.local/bin:$PATH\"")
     for cli, binary in (("claude", "claude"), ("codex", "codex"), ("kiro", "kiro-cli")):
@@ -830,7 +806,7 @@ def cmd_watch(args: list[str]) -> int:
 
 
 def _pane_of(p: Project, slug: str) -> str:
-    pane = find_pane(lane_by_slug(p, slug))
+    pane = find_pane(p, lane_by_slug(p, slug))
     if pane is None:
         raise SystemExit(f"error: el carril {slug} no tiene panel abierto")
     return pane[0]
@@ -842,7 +818,8 @@ def cmd_peek(args: list[str]) -> int:
         print("uso: lane peek <slug> [-n N]", file=sys.stderr)
         return 2
     n = int(args[args.index("-n") + 1]) if "-n" in args else 40
-    text = tmux("capture-pane", "-p", "-t", _pane_of(project(), slugs[0]), "-S", f"-{max(n, 80)}").stdout
+    p = project()
+    text = p.mux.capture(_pane_of(p, slugs[0]), max(n, 80))
     print("\n".join(text.rstrip().splitlines()[-n:]))
     return 0
 
@@ -851,10 +828,11 @@ def cmd_tell(args: list[str]) -> int:
     if len(args) < 2:
         print("uso: lane tell <slug> <texto...>", file=sys.stderr)
         return 2
-    target = _pane_of(project(), args[0])
-    tmux("send-keys", "-t", target, "-l", " ".join(args[1:]))
+    p = project()
+    target = _pane_of(p, args[0])
+    p.mux.send_text(target, " ".join(args[1:]))
     time.sleep(0.3)  # los TUIs tratan texto+Enter pegados como un pegado multilinea
-    tmux("send-keys", "-t", target, "Enter")
+    p.mux.send_enter(target)
     print(f"enviado a {args[0]}")
     return 0
 
@@ -862,24 +840,17 @@ def cmd_tell(args: list[str]) -> int:
 def cmd_mate(args: list[str]) -> int:
     """Abre el mate en el worktree principal, o salta a el si ya esta abierto."""
     p = project()
-    panes = tmux("list-panes", "-a", "-F", "#{session_name}:#{window_index}\t#{window_name}\t#{pane_current_path}").stdout
-    existing = [t for t, name, cwd in (ln.split("\t") for ln in panes.splitlines()) if name == MATE_WINDOW and cwd == str(p.root)]
-    if not existing:
+    target = p.mux.find_window(MATE_WINDOW, p.root)
+    if target is None:
         agent = args[args.index("--agent") + 1] if "--agent" in args else p.get("mate.agent", "claude")
         local = p.root / ".lane" / "mate.md"
         prompt = (f"Eres el mate de {p.name}. Lee {MATE_ROLE} entero antes de nada: tu rol manda sobre el protocolo de carril."
                   + (f" Despues lee {local}: lo especifico de este repo, que manda sobre el general." if local.exists() else "")
                   + " Luego haz su arranque y presentate en una linea.")
         session = launch(p, MATE_WINDOW, p.root, agent_command(p, agent, prompt, p.root), env="export LANE_ROLE=mate; ")
-        existing = [f"{session}:{MATE_WINDOW}"]
-        print(f"mate ({agent}) abierto en tmux {existing[0]}")
-    target = existing[0]
-    if os.environ.get("TMUX"):
-        tmux("switch-client", "-t", target)
-        return 0
-    if sys.stdout.isatty():
-        os.execvp("tmux", ["tmux", "attach", "-t", target])
-    return 0
+        target = f"{session}:{MATE_WINDOW}"
+        print(f"mate ({agent}) abierto en {p.mux.name} {target}")
+    return p.mux.focus(target)
 
 
 def cmd_init(args: list[str]) -> int:
@@ -930,7 +901,7 @@ def main(argv: list[str]) -> int:
         "mate": cmd_mate, "watch": cmd_watch, "peek": cmd_peek, "tell": cmd_tell,
         "install": cmd_install, "sync": cmd_sync, "recipes": cmd_recipes,
         "verify": lambda a: run_core("verify.sh", a),
-        "tmux": lambda a: (configure_tmux(), 0)[1],
+        "tmux": lambda a: (configure_mux(any_mux()), 0)[1],
         "brief": lambda a: (print(BRIEF_TEMPLATE), 0)[1],
     }
     if cmd not in table:

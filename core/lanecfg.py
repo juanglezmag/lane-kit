@@ -53,6 +53,32 @@ def as_map(value: str) -> dict[str, str]:
     return out
 
 
+def as_bool(value: str, default: bool = False) -> bool:
+    v = value.strip().lower()
+    if not v:
+        return default
+    if v in {"1", "true", "yes", "on", "si"}:
+        return True
+    if v in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"no es un booleano: {value!r}")
+
+
+MUX_BACKENDS = ("auto", "tmux", "rex")
+
+
+def mux_settings(cfg: configparser.ConfigParser) -> dict:
+    """[mux] validado. backend: auto | tmux | rex (auto por defecto). diff_split: bool (false por defecto)."""
+    backend = (get(cfg, "mux.backend", "auto") or "auto").lower()
+    if backend not in MUX_BACKENDS:
+        raise SystemExit(f"error: [mux] backend = {backend} no vale ({' | '.join(MUX_BACKENDS)})")
+    try:
+        diff_split = as_bool(get(cfg, "mux.diff_split"))
+    except ValueError as e:
+        raise SystemExit(f"error: [mux] diff_split: {e}") from None
+    return {"backend": backend, "diff_split": diff_split}
+
+
 def main(argv: list[str]) -> int:
     if len(argv) >= 2 and argv[0] == "get":
         print(get(load(), argv[1], argv[2] if len(argv) > 2 else ""))
